@@ -17,7 +17,19 @@ from src.agent_setups.HIL_observer import DummyHILObserver as HILObserver
 from src.sim_environment.optimization_problem import *
 
 # -------------------
-from src.agent_setups.decentral_agent_stub import DecentralAgent
+# choose the agent with the 3rd command argument: "agg" (default) or "admm"
+AGENT_TYPE = "agg"
+if len(sys.argv) > 3:
+    AGENT_TYPE = sys.argv[3]
+
+if AGENT_TYPE == "agg":
+    from src.agent_setups.aggregating_agent import DecentralAgent
+elif AGENT_TYPE == "admm":
+    from src.agent_setups.decentral_agent import DecentralAgent
+else:
+    raise ValueError(f"Unknown agent type '{AGENT_TYPE}', use 'agg' or 'admm'")
+print(f"Agent type: {AGENT_TYPE}")
+
 from scenarios.decentral_scenarios import get_test_scenarios
 from src.sim_environment.messages import SCENARIO_CODEC, SetDoneMsg
 
