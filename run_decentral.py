@@ -40,6 +40,9 @@ SCENARIO_NR = 0
 RNG_SEED = 0
 # agents get 0.5 * STEP_TIME_S to reschedule after each target update
 STEP_TIME_S = 0.2
+# ADMM needs several iterations per re-plan, so it gets more time per step
+if AGENT_TYPE == "admm":
+    STEP_TIME_S = 6.0
 if len(sys.argv) > 1:
     SCENARIO_NR = int(sys.argv[1])
 
