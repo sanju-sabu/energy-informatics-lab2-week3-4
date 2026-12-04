@@ -48,6 +48,10 @@ RHO = 0.5          # fixed penalty parameter rho
 TOLERANCE = 0.01   # stop when the residuals are below this (power units)
 MAX_ITER = 200     # stop at the latest after this many iterations
 
+# min-ID flooding has no termination detection: before the first plan,
+# every agent waits this long so the election and the tree are finished
+ELECTION_WAIT_S = 0.5
+
 
 # ------------------------------------
 # Messages
@@ -175,6 +179,8 @@ class DecentralAgent(Agent):
         self.zbar = []
         self.u = []
         self.round_start_time = {}
+        # leader only: how long each round took (analysis: run-time)
+        self.round_durations = {}
         # leader only: total cost after every iteration, per round (analysis: convergence)
         self.cost_history = {}
 
@@ -241,10 +247,7 @@ class DecentralAgent(Agent):
             self.schedule_instant_task(self.handle_target_update(content, meta))
 
         if isinstance(content, NotifyReadyRequestMsg):
-            # the device states from the start are known, so round -1 can begin
-            self.get_state_ready(-1).set_result(True)
-            if self.is_leader():
-                self.start_round(-1)
+            self.schedule_instant_task(self.start_after_election())
             self.schedule_instant_task(self.handle_ready_request(sender))
 
         if isinstance(content, StateReplyMsg):
@@ -261,6 +264,14 @@ class DecentralAgent(Agent):
 
         if isinstance(content, XSumMsg):
             self.handle_x_sum(content)
+
+    async def start_after_election(self):
+        # give the election time to finish, then start the initial plan (round -1);
+        # the device states from the start are known, so round -1 needs no state request
+        await asyncio.sleep(ELECTION_WAIT_S)
+        self.get_state_ready(-1).set_result(True)
+        if self.is_leader():
+            self.start_round(-1)
 
     def get_state_ready(self, t):
         if t not in self.state_ready:
@@ -328,6 +339,7 @@ class DecentralAgent(Agent):
 
         if (primal < TOLERANCE and dual < TOLERANCE) or k + 1 >= MAX_ITER:
             duration = time.perf_counter() - self.round_start_time[t]
+            self.round_durations[t] = duration
             print(f"t={t}: ADMM {k + 1} iterations, cost = {total_cost:.1f}, took {duration:.3f} s")
             self.send_x_update(t, k + 1, final=True)
         else:

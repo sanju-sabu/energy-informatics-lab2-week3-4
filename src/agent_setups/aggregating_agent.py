@@ -21,6 +21,10 @@ from src.sim_environment.messages import (
     StateReplyMsg,
 )
 
+# min-ID flooding has no termination detection: before the first plan,
+# every agent waits this long so the election and the tree are finished
+ELECTION_WAIT_S = 0.5
+
 
 # ------------------------------------
 # New message types for the aggregating agent
@@ -98,11 +102,21 @@ class DecentralAgent(Agent):
         self.latest_plan_t = None
         # leader only: when each round started, to measure re-planning time
         self.round_start_time = {}
+        # leader only: how long each round took (analysis: run-time)
+        self.round_durations = {}
+
+        # analysis: how many messages this agent sent
+        self.sent_messages = 0
 
         # various futures objects for control flow
         self.init_schedule_done = asyncio.Future()
         self.done = asyncio.Future()
         self.state_request_fut = asyncio.Future()
+
+    def send(self, msg, receiver):
+        # all algorithm messages go through here so we can count them
+        self.sent_messages += 1
+        self.schedule_instant_message(msg, receiver)
 
     def on_register(self):
         # self.aid is e.g. "con_2" -> my_id = 2
@@ -122,7 +136,7 @@ class DecentralAgent(Agent):
     def send_leader_to_neighbors(self):
         msg = LeaderMsg(self.leader_id)
         for neighbor in self.neighbors():
-            self.schedule_instant_message(msg, neighbor)
+            self.send(msg, neighbor)
 
     def handle_leader_msg(self, content, sender):
         if content.leader_id < self.leader_id:
@@ -135,8 +149,8 @@ class DecentralAgent(Agent):
             # tell the old and the new parent about the change
             if old_parent != self.parent:
                 if old_parent is not None:
-                    self.schedule_instant_message(ChildMsg(False), old_parent)
-                self.schedule_instant_message(ChildMsg(True), self.parent)
+                    self.send(ChildMsg(False), old_parent)
+                self.send(ChildMsg(True), self.parent)
 
     def handle_child_msg(self, content, sender):
         if content.is_child:
@@ -148,6 +162,11 @@ class DecentralAgent(Agent):
     # ------------------------------------
     # Collecting device information at the leader (Stage B)
     # ------------------------------------
+    async def start_after_election(self):
+        # give the election time to finish, then start the initial plan (round -1)
+        await asyncio.sleep(ELECTION_WAIT_S)
+        self.start_collection(-1)
+
     def start_collection(self, t):
         self.rounds_started.add(t)
         if self.parent is None:
@@ -182,7 +201,7 @@ class DecentralAgent(Agent):
             # no parent: I am the leader and now know every device
             self.leader_solve(bundle)
         else:
-            self.schedule_instant_message(bundle, self.parent)
+            self.send(bundle, self.parent)
 
     # ------------------------------------
     # The leader solves the central ED problem (Stage C)
@@ -203,6 +222,7 @@ class DecentralAgent(Agent):
         schedules, cost = ED_solve(devices, committed_units, target, self.c_dev)
 
         duration = time.perf_counter() - self.round_start_time.pop(info.t)
+        self.round_durations[info.t] = duration
         print(f"t={info.t}: leader planned {len(target)} steps, "
               f"cost = {cost:.1f}, took {duration:.3f} s")
 
@@ -232,7 +252,7 @@ class DecentralAgent(Agent):
         # pass the plan on to my children
         msg = ScheduleMsg(t, ids, schedules)
         for child in self.children:
-            self.schedule_instant_message(msg, child)
+            self.send(msg, child)
 
     def handle_schedule_msg(self, content):
         self.distribute_schedules(content.t, content.ids, content.schedules)
@@ -245,13 +265,14 @@ class DecentralAgent(Agent):
         sender = sender_addr(meta)
 
         if isinstance(content, SetDoneMsg):
+            print(f"{self.aid}: sent {self.sent_messages} messages")
             self.done.set_result(True)
 
         if isinstance(content, TargetUpdateMsg):
             self.schedule_instant_task(self.handle_target_update(content, meta))
 
         if isinstance(content, NotifyReadyRequestMsg):
-            self.start_collection(-1)
+            self.schedule_instant_task(self.start_after_election())
             self.schedule_instant_task(self.handle_ready_request(sender))
 
         if isinstance(content, StateReplyMsg):
