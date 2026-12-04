@@ -178,6 +178,11 @@ class DecentralAgent(Agent):
         # leader only: when each round started, to measure re-planning time
         self.round_start_time = {}
 
+        # analysis: how many messages this agent sent, how long the last plan took
+        self.sent_messages = 0
+        self.last_plan_time = None
+        self.last_iterations = None
+
         # various futures objects for control flow
         self.init_schedule_done = asyncio.Future()
         self.done = asyncio.Future()
@@ -186,6 +191,11 @@ class DecentralAgent(Agent):
     # ------------------------------------
     # Leader election: smallest ID wins, parents form a tree
     # ------------------------------------
+    def send(self, msg, receiver):
+        # every message of our algorithm goes through here, so we can count it
+        self.sent_messages += 1
+        self.schedule_instant_message(msg, receiver)
+
     def on_register(self):
         # "con_2" -> 2
         self.my_id = int(self.aid.split("_")[1])
@@ -197,7 +207,7 @@ class DecentralAgent(Agent):
 
     def send_leader_to_neighbors(self):
         for neighbor in self.neighbors():
-            self.schedule_instant_message(LeaderMsg(self.leader_id), neighbor)
+            self.send(LeaderMsg(self.leader_id), neighbor)
 
     def handle_leader_msg(self, content, sender):
         if content.leader_id < self.leader_id:
@@ -207,8 +217,8 @@ class DecentralAgent(Agent):
             self.send_leader_to_neighbors()
             if old_parent != self.parent:
                 if old_parent is not None:
-                    self.schedule_instant_message(ChildMsg(False), old_parent)
-                self.schedule_instant_message(ChildMsg(True), self.parent)
+                    self.send(ChildMsg(False), old_parent)
+                self.send(ChildMsg(True), self.parent)
 
     def handle_child_msg(self, content, sender):
         if content.is_child:
@@ -226,6 +236,7 @@ class DecentralAgent(Agent):
         sender = sender_addr(meta)
 
         if isinstance(content, SetDoneMsg):
+            print(f"{self.aid}: sent {self.sent_messages} messages")
             self.done.set_result(True)
 
         if isinstance(content, TargetUpdateMsg):
@@ -316,6 +327,8 @@ class DecentralAgent(Agent):
 
         if (primal < TOLERANCE and dual < TOLERANCE) or k + 1 >= MAX_ITER:
             duration = time.perf_counter() - self.round_start_time[t]
+            self.last_plan_time = duration
+            self.last_iterations = k + 1
             print(f"t={t}: ADMM {k + 1} iterations, took {duration:.3f} s")
             self.send_x_update(t, k + 1, final=True)
         else:
@@ -334,7 +347,7 @@ class DecentralAgent(Agent):
 
         # pass the message on to my children
         for child in self.children:
-            self.schedule_instant_message(msg, child)
+            self.send(msg, child)
 
         if msg.final:
             self.use_schedule(msg.t)
@@ -381,7 +394,7 @@ class DecentralAgent(Agent):
         if self.is_leader():
             self.leader_step(t, k, x_sum, count)
         else:
-            self.schedule_instant_message(XSumMsg(t, k, x_sum, count), self.parent)
+            self.send(XSumMsg(t, k, x_sum, count), self.parent)
 
     def use_schedule(self, t):
         if self.latest_plan_t is not None and t < self.latest_plan_t:
