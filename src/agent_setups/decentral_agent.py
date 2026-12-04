@@ -101,8 +101,6 @@ class XSumMsg:
     x_sum: list[float]
     # how many agents are in this sum
     count: int
-    # their operating cost (only to print the total cost at the leader)
-    op_cost: float
 
 
 SCENARIO_CODEC.add_serializer(*XSumMsg.__serializer__())
@@ -132,8 +130,7 @@ def local_x_update(device, v, rho):
     pyo.SolverFactory("highs").solve(model)
 
     x = [pyo.value(p[t]) for t in range(n_steps)]
-    op_cost = sum(pyo.value(c[t]) for t in range(n_steps))
-    return x, op_cost
+    return x
 
 
 def soft_threshold(a, kappa):
@@ -165,7 +162,7 @@ class DecentralAgent(Agent):
         self.x = []
         # newest round t I work on, older rounds are ignored
         self.current_t = -1
-        # my own result per (t, k): (x, op_cost)
+        # my own x per (t, k)
         self.my_results = {}
         # the XSumMsg of my children per (t, k)
         self.child_sums = {}
@@ -178,24 +175,13 @@ class DecentralAgent(Agent):
         self.xbar = []
         self.zbar = []
         self.u = []
+        # leader only: when each round started, to measure re-planning time
         self.round_start_time = {}
-        # leader only: how long each round took (analysis: run-time)
-        self.round_durations = {}
-        # leader only: total cost after every iteration, per round (analysis: convergence)
-        self.cost_history = {}
-
-        # analysis: how many messages this agent sent
-        self.sent_messages = 0
 
         # various futures objects for control flow
         self.init_schedule_done = asyncio.Future()
         self.done = asyncio.Future()
         self.state_request_fut = asyncio.Future()
-
-    def send(self, msg, receiver):
-        # all algorithm messages go through here so we can count them
-        self.sent_messages += 1
-        self.schedule_instant_message(msg, receiver)
 
     # ------------------------------------
     # Leader election: smallest ID wins, parents form a tree
@@ -211,7 +197,7 @@ class DecentralAgent(Agent):
 
     def send_leader_to_neighbors(self):
         for neighbor in self.neighbors():
-            self.send(LeaderMsg(self.leader_id), neighbor)
+            self.schedule_instant_message(LeaderMsg(self.leader_id), neighbor)
 
     def handle_leader_msg(self, content, sender):
         if content.leader_id < self.leader_id:
@@ -221,8 +207,8 @@ class DecentralAgent(Agent):
             self.send_leader_to_neighbors()
             if old_parent != self.parent:
                 if old_parent is not None:
-                    self.send(ChildMsg(False), old_parent)
-                self.send(ChildMsg(True), self.parent)
+                    self.schedule_instant_message(ChildMsg(False), old_parent)
+                self.schedule_instant_message(ChildMsg(True), self.parent)
 
     def handle_child_msg(self, content, sender):
         if content.is_child:
@@ -240,7 +226,6 @@ class DecentralAgent(Agent):
         sender = sender_addr(meta)
 
         if isinstance(content, SetDoneMsg):
-            print(f"{self.aid}: sent {self.sent_messages} messages")
             self.done.set_result(True)
 
         if isinstance(content, TargetUpdateMsg):
@@ -284,7 +269,6 @@ class DecentralAgent(Agent):
     def start_round(self, t):
         self.current_t = t
         self.round_start_time[t] = time.perf_counter()
-        self.cost_history[t] = []
 
         # every round starts from zero
         n = len(self.target[max(t, 0):])
@@ -301,7 +285,7 @@ class DecentralAgent(Agent):
         # the leader handles its own message like everyone else
         self.schedule_instant_task(self.handle_x_update(XUpdateMsg(t, k, w, final)))
 
-    def leader_step(self, t, k, x_sum, count, op_cost):
+    def leader_step(self, t, k, x_sum, count):
         if t != self.current_t:
             return  # an older round, a newer target already arrived
 
@@ -323,13 +307,6 @@ class DecentralAgent(Agent):
         for step in range(len(target)):
             self.u[step] = self.u[step] + self.xbar[step] - self.zbar[step]
 
-        # total cost of the current x of all agents
-        deviation_cost = 0
-        for step in range(len(target)):
-            deviation_cost += self.c_dev * abs(target[step] - x_sum[step])
-        total_cost = op_cost + deviation_cost
-        self.cost_history[t].append(total_cost)
-
         # residuals: do the agents agree (primal) and does zbar still move (dual)?
         primal = 0
         dual = 0
@@ -339,8 +316,7 @@ class DecentralAgent(Agent):
 
         if (primal < TOLERANCE and dual < TOLERANCE) or k + 1 >= MAX_ITER:
             duration = time.perf_counter() - self.round_start_time[t]
-            self.round_durations[t] = duration
-            print(f"t={t}: ADMM {k + 1} iterations, cost = {total_cost:.1f}, took {duration:.3f} s")
+            print(f"t={t}: ADMM {k + 1} iterations, took {duration:.3f} s")
             self.send_x_update(t, k + 1, final=True)
         else:
             self.send_x_update(t, k + 1, final=False)
@@ -358,7 +334,7 @@ class DecentralAgent(Agent):
 
         # pass the message on to my children
         for child in self.children:
-            self.send(msg, child)
+            self.schedule_instant_message(msg, child)
 
         if msg.final:
             self.use_schedule(msg.t)
@@ -371,9 +347,9 @@ class DecentralAgent(Agent):
         else:
             x_old = self.x
         v = [x_old[step] + msg.w[step] for step in range(n)]
-        self.x, op_cost = local_x_update(self.device, v, RHO)
+        self.x = local_x_update(self.device, v, RHO)
 
-        self.my_results[(msg.t, msg.k)] = (self.x, op_cost)
+        self.my_results[(msg.t, msg.k)] = self.x
         self.try_send_sum_up(msg.t, msg.k)
 
     def handle_x_sum(self, content):
@@ -392,7 +368,7 @@ class DecentralAgent(Agent):
         if len(reports) < len(self.children):
             return
 
-        x, op_cost = self.my_results.pop(key)
+        x = self.my_results.pop(key)
         self.child_sums.pop(key, None)
 
         x_sum = list(x)
@@ -401,12 +377,11 @@ class DecentralAgent(Agent):
             for step in range(len(x_sum)):
                 x_sum[step] += report.x_sum[step]
             count += report.count
-            op_cost += report.op_cost
 
         if self.is_leader():
-            self.leader_step(t, k, x_sum, count, op_cost)
+            self.leader_step(t, k, x_sum, count)
         else:
-            self.send(XSumMsg(t, k, x_sum, count, op_cost), self.parent)
+            self.schedule_instant_message(XSumMsg(t, k, x_sum, count), self.parent)
 
     def use_schedule(self, t):
         if self.latest_plan_t is not None and t < self.latest_plan_t:
